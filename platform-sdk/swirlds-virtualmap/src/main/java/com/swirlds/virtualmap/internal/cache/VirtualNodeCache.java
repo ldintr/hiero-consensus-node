@@ -704,6 +704,15 @@ public final class VirtualNodeCache {
         final Bytes key = leaf.keyBytes();
         assert key != Bytes.EMPTY : "Keys cannot be empty";
         assert key.length() > 0 : "Keys cannot be empty";
+        final Mutation<Bytes, VirtualLeafBytes> current = keyToDirtyLeafIndex.get(key);
+        if (current != null && current.version == fastCopyVersion.get()) {
+            // Only this (handle) thread creates mutations for the current version, and purges never touch them,
+            // so a mutation that is already in the index can be updated in place without locking its bin
+            final Mutation<Bytes, VirtualLeafBytes> updated = mutate(leaf, current, true);
+            assert updated.isDeleted();
+            assert pathToDirtyKeyIndex.get(leaf.path()).isDeleted() : "It should be deleted too";
+            return;
+        }
         keyToDirtyLeafIndex.compute(key, (_, mutations) -> {
             mutations = mutate(leaf, mutations, true);
             assert mutations.isDeleted();
@@ -1097,6 +1106,22 @@ public final class VirtualNodeCache {
      * @throws NullPointerException if {@code dirtyPaths} is null.
      */
     private void updateKeyAtPath(final Bytes value, final long path) {
+        final Mutation<Long, Bytes> current = pathToDirtyKeyIndex.get(path);
+        if (current != null && current.version == fastCopyVersion.get()) {
+            // Same single-writer reasoning as in deleteLeaf(): update the existing current-version mutation in place
+            if (current.value != value) {
+                assert current.notFiltered();
+                if (current.value != null) {
+                    estimatedSizeInBytes.addAndGet(-current.value.length());
+                }
+                current.value = value;
+                if (value != null) {
+                    estimatedSizeInBytes.addAndGet(value.length());
+                }
+                current.setDeleted(value == null);
+            }
+            return;
+        }
         pathToDirtyKeyIndex.compute(path, (_, mutation) -> {
             if (mutation == null || mutation.version != fastCopyVersion.get()) {
                 // It must be that there is *NO* mutation in the dirtyPaths for this cache version.
